@@ -780,6 +780,15 @@ gst_v4l2_video_enc_start (GstVideoEncoder * encoder)
   return TRUE;
 }
 
+static void
+gst_v4l2_video_enc_notify_loop_stopped (GstV4l2VideoEnc * self)
+{
+  g_mutex_lock (&self->loop_lock);
+  self->loop_running = FALSE;
+  g_cond_broadcast (&self->loop_cond);
+  g_mutex_unlock (&self->loop_lock);
+}
+
 static gboolean
 gst_v4l2_video_enc_stop (GstVideoEncoder * encoder)
 {
@@ -792,6 +801,7 @@ gst_v4l2_video_enc_stop (GstVideoEncoder * encoder)
 
   /* Wait for capture thread to stop */
   gst_pad_stop_task (encoder->srcpad);
+  gst_v4l2_video_enc_notify_loop_stopped (self);
 
   GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
   self->output_flow = GST_FLOW_OK;
@@ -868,13 +878,11 @@ gst_v4l2_video_enc_finish (GstVideoEncoder * encoder)
   if (gst_v4l2_encoder_cmd (self->v4l2capture, V4L2_ENC_CMD_STOP,
           V4L2_DEC_CMD_STOP_TO_BLACK)) {
 #endif
-    GstTask *task = encoder->srcpad->task;
-
-    /* Wait for the task to be drained */
-    GST_OBJECT_LOCK (task);
-    while (GST_TASK_STATE (task) == GST_TASK_STARTED)
-      GST_TASK_WAIT (task);
-    GST_OBJECT_UNLOCK (task);
+    /* Wait for the task to be drained or stopped by a concurrent flush/stop */
+    g_mutex_lock (&self->loop_lock);
+    while (self->loop_running)
+      g_cond_wait (&self->loop_cond, &self->loop_lock);
+    g_mutex_unlock (&self->loop_lock);
     ret = GST_FLOW_FLUSHING;
   }
 
@@ -886,6 +894,7 @@ gst_v4l2_video_enc_finish (GstVideoEncoder * encoder)
               V4L2_CID_MPEG_SET_POLL_INTERRUPT, 0);
 #endif
   gst_pad_stop_task (encoder->srcpad);
+  gst_v4l2_video_enc_notify_loop_stopped (self);
   GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
 
   if (ret == GST_FLOW_FLUSHING)
@@ -1619,6 +1628,7 @@ beach:
   self->output_flow = ret;
   g_atomic_int_set (&self->processing, FALSE);
   gst_v4l2_object_unlock (self->v4l2output);
+  gst_v4l2_video_enc_notify_loop_stopped (self);
   gst_pad_pause_task (encoder->srcpad);
 }
 
@@ -1630,6 +1640,7 @@ gst_v4l2_video_enc_loop_stopped (GstV4l2VideoEnc * self)
     self->output_flow = GST_FLOW_FLUSHING;
     g_atomic_int_set (&self->processing, FALSE);
   }
+  gst_v4l2_video_enc_notify_loop_stopped (self);
 
   GST_DEBUG_OBJECT (self, "Encoding task destroyed: %s",
       gst_flow_get_name (self->output_flow));
@@ -1706,6 +1717,9 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
 
     /* Start the processing task, when it quits, the task will disable input
      * processing to unlock input if draining, or prevent potential block */
+    g_mutex_lock (&self->loop_lock);
+    self->loop_running = TRUE;
+    g_mutex_unlock (&self->loop_lock);
     if (!gst_pad_start_task (encoder->srcpad,
             (GstTaskFunction) gst_v4l2_video_enc_loop, self,
             (GDestroyNotify) gst_v4l2_video_enc_loop_stopped))
@@ -1780,6 +1794,7 @@ start_task_failed:
     GST_ELEMENT_ERROR (self, RESOURCE, FAILED,
         (_("Failed to start encoding thread.")), (NULL));
     g_atomic_int_set (&self->processing, FALSE);
+    gst_v4l2_video_enc_notify_loop_stopped (self);
     ret = GST_FLOW_ERROR;
     goto drop;
   }
@@ -1994,6 +2009,7 @@ gst_v4l2_video_enc_sink_event (GstVideoEncoder * encoder, GstEvent * event)
               V4L2_CID_MPEG_SET_POLL_INTERRUPT, 0);
 #endif
       gst_pad_stop_task (encoder->srcpad);
+      gst_v4l2_video_enc_notify_loop_stopped (self);
       GST_DEBUG_OBJECT (self, "flush start done");
     default:
       break;
@@ -2073,6 +2089,9 @@ gst_v4l2_video_enc_finalize (GObject * object)
 {
   GstV4l2VideoEnc *self = GST_V4L2_VIDEO_ENC (object);
 
+  g_cond_clear (&self->loop_cond);
+  g_mutex_clear (&self->loop_lock);
+
   gst_v4l2_object_destroy (self->v4l2capture);
   gst_v4l2_object_destroy (self->v4l2output);
 
@@ -2083,6 +2102,9 @@ static void
 gst_v4l2_video_enc_init (GstV4l2VideoEnc * self)
 {
   /* V4L2 object are created in subinstance_init */
+  g_mutex_init (&self->loop_lock);
+  g_cond_init (&self->loop_cond);
+  self->loop_running = FALSE;
 #ifdef USE_V4L2_TARGET_NV
   self->ratecontrol = DEFAULT_RATE_CONTROL;
   self->bitrate = GST_V4L2_VIDEO_ENC_BITRATE_DEFAULT;

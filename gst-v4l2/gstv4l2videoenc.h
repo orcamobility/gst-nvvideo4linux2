@@ -119,6 +119,10 @@ struct _GstV4l2VideoEnc
   gboolean processing;
   GstFlowReturn output_flow;
 
+  GMutex loop_lock;
+  GCond loop_cond;
+  gboolean loop_running;
+
 };
 
 struct _GstV4l2VideoEncClass

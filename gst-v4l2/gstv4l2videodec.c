@@ -700,6 +700,15 @@ gst_v4l2_video_dec_start (GstVideoDecoder * decoder)
   return TRUE;
 }
 
+static void
+gst_v4l2_video_dec_notify_loop_stopped (GstV4l2VideoDec * self)
+{
+  g_mutex_lock (&self->loop_lock);
+  self->loop_running = FALSE;
+  g_cond_broadcast (&self->loop_cond);
+  g_mutex_unlock (&self->loop_lock);
+}
+
 static gboolean
 gst_v4l2_video_dec_stop (GstVideoDecoder * decoder)
 {
@@ -716,6 +725,7 @@ gst_v4l2_video_dec_stop (GstVideoDecoder * decoder)
               V4L2_CID_MPEG_SET_POLL_INTERRUPT, 0);
 #endif
   gst_pad_stop_task (decoder->srcpad);
+  gst_v4l2_video_dec_notify_loop_stopped (self);
 
   GST_VIDEO_DECODER_STREAM_LOCK (decoder);
   self->output_flow = GST_FLOW_OK;
@@ -946,6 +956,7 @@ gst_v4l2_video_dec_flush (GstVideoDecoder * decoder)
               V4L2_CID_MPEG_SET_POLL_INTERRUPT, 0);
 #endif
     gst_pad_stop_task (decoder->srcpad);
+    gst_v4l2_video_dec_notify_loop_stopped (self);
     GST_VIDEO_DECODER_STREAM_LOCK (decoder);
   }
 
@@ -1027,17 +1038,12 @@ gst_v4l2_video_dec_finish (GstVideoDecoder * decoder)
   if (gst_v4l2_decoder_cmd (self->v4l2output, V4L2_DEC_CMD_STOP,
           V4L2_DEC_CMD_STOP_TO_BLACK)) {
 #endif
-    GstTask *task = decoder->srcpad->task;
-    if (!task) {
-        goto stop_task;
-    }
-
-    /* If the decoder stop command succeeded, just wait until processing is
-     * finished */
-    GST_OBJECT_LOCK (task);
-    while (GST_TASK_STATE (task) == GST_TASK_STARTED)
-      GST_TASK_WAIT (task);
-    GST_OBJECT_UNLOCK (task);
+    /* If the decoder stop command succeeded, wait until processing is
+     * finished or stopped by a concurrent flush/stop */
+    g_mutex_lock (&self->loop_lock);
+    while (self->loop_running)
+      g_cond_wait (&self->loop_cond, &self->loop_lock);
+    g_mutex_unlock (&self->loop_lock);
     ret = GST_FLOW_FLUSHING;
   } else {
     /* otherwise keep queuing empty buffers until the processing thread has
@@ -1053,13 +1059,13 @@ gst_v4l2_video_dec_finish (GstVideoDecoder * decoder)
 
   /* and ensure the processing thread has stopped in case another error
    * occured. */
-stop_task:
   gst_v4l2_object_unlock (self->v4l2capture);
 #ifdef USE_V4L2_TARGET_NV
   set_v4l2_video_mpeg_class (self->v4l2capture,
               V4L2_CID_MPEG_SET_POLL_INTERRUPT, 0);
 #endif
   gst_pad_stop_task (decoder->srcpad);
+  gst_v4l2_video_dec_notify_loop_stopped (self);
   GST_VIDEO_DECODER_STREAM_LOCK (decoder);
 
   if (ret == GST_FLOW_FLUSHING)
@@ -1336,6 +1342,7 @@ beach:
   gst_buffer_replace (&buffer, NULL);
   self->output_flow = ret;
   gst_v4l2_object_unlock (self->v4l2output);
+  gst_v4l2_video_dec_notify_loop_stopped (self);
   gst_pad_pause_task (decoder->srcpad);
 }
 
@@ -2159,8 +2166,12 @@ gst_v4l2_video_dec_handle_frame (GstVideoDecoder * decoder,
     /* Start the processing task, when it quits, the task will disable input
      * processing to unlock input if draining, or prevent potential block */
     self->output_flow = GST_FLOW_FLUSHING;
+    g_mutex_lock (&self->loop_lock);
+    self->loop_running = TRUE;
+    g_mutex_unlock (&self->loop_lock);
     if (!gst_pad_start_task (decoder->srcpad,
-            (GstTaskFunction) gst_v4l2_video_dec_loop, self, NULL))
+            (GstTaskFunction) gst_v4l2_video_dec_loop, self,
+            (GDestroyNotify) gst_v4l2_video_dec_notify_loop_stopped))
       goto start_task_failed;
   }
 
@@ -2257,6 +2268,7 @@ start_task_failed:
   {
     GST_ELEMENT_ERROR (self, RESOURCE, FAILED,
         (_("Failed to start decoding thread.")), (NULL));
+    gst_v4l2_video_dec_notify_loop_stopped (self);
     ret = GST_FLOW_ERROR;
     goto drop;
   }
@@ -2488,6 +2500,7 @@ gst_v4l2_video_dec_change_state (GstElement * element,
               V4L2_CID_MPEG_SET_POLL_INTERRUPT, 0);
 #endif
     gst_pad_stop_task (decoder->srcpad);
+    gst_v4l2_video_dec_notify_loop_stopped (self);
   }
 
   return GST_ELEMENT_CLASS (parent_class)->change_state (element, transition);
@@ -2513,6 +2526,8 @@ gst_v4l2_video_dec_finalize (GObject * object)
   g_cond_clear (&self->v4l2capture->cplane_stopped_cond);
   g_mutex_clear (&self->v4l2capture->cplane_stopped_lock);
 #endif
+  g_cond_clear (&self->loop_cond);
+  g_mutex_clear (&self->loop_lock);
 
   gst_v4l2_object_destroy (self->v4l2capture);
   gst_v4l2_object_destroy (self->v4l2output);
@@ -2524,6 +2539,9 @@ static void
 gst_v4l2_video_dec_init (GstV4l2VideoDec * self)
 {
   /* V4L2 object are created in subinstance_init */
+  g_mutex_init (&self->loop_lock);
+  g_cond_init (&self->loop_cond);
+  self->loop_running = FALSE;
 #ifdef USE_V4L2_TARGET_NV
   if (is_cuvid == TRUE) {
     default_num_extra_surfaces = 0; //default for dGPU

@@ -80,6 +80,10 @@ struct _GstV4l2VideoDec
   gboolean active;
   GstFlowReturn output_flow;
   guint64 frame_num;
+
+  GMutex loop_lock;
+  GCond loop_cond;
+  gboolean loop_running;
 #ifdef USE_V4L2_TARGET_NV
   GHashTable* hash_pts_systemtime;
   gdouble buffer_in_time;
