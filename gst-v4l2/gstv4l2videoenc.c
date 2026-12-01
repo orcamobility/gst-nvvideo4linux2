@@ -1727,7 +1727,27 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
   }
 
   if (frame->input_buffer) {
-    
+    if (GST_VIDEO_CODEC_FRAME_IS_FORCE_KEYFRAME (frame)) {
+#ifdef USE_V4L2_TARGET_NV
+      if (is_cuvid == TRUE) {
+        if (!set_v4l2_video_mpeg_class (self->v4l2output,
+                V4L2_CID_MPEG_VIDEOENC_FORCE_IDR_FRAME, 1)) {
+          GST_WARNING_OBJECT (self, "Failed to force IDR frame");
+        }
+      } else if (GST_V4L2_BUFFER_POOL (self->v4l2output->pool)->streaming) {
+        gst_v4l2_video_encoder_forceIDR (self);
+      }
+#else
+      struct v4l2_control ctrl = { V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1 };
+      if (self->v4l2output->ioctl (self->v4l2output->video_fd, VIDIOC_S_CTRL,
+              &ctrl) < 0)
+        GST_ELEMENT_WARNING (self, RESOURCE, FAILED,
+            (_("Failed to force keyframe.")),
+            ("VIDIOC_S_CTRL (V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME) failed: %s (%d)",
+                g_strerror (errno), errno));
+#endif
+    }
+
     GstVideoSEIMeta *meta =
         (GstVideoSEIMeta *) gst_buffer_get_meta (frame->input_buffer,
                 GST_VIDEO_SEI_META_API_TYPE);
@@ -2913,11 +2933,14 @@ gst_v4l2_video_encoder_forceIDR (GstV4l2VideoEnc * self)
 
   control.id = V4L2_CID_MPEG_MFC51_VIDEO_FORCE_FRAME_TYPE;
 
-  if (!GST_V4L2_IS_OPEN (v4l2object))
-    g_print ("V4L2 device is not open\n");
+  if (!GST_V4L2_IS_OPEN (v4l2object)) {
+    GST_WARNING_OBJECT (self, "V4L2 device is not open");
+    return;
+  }
   ret = v4l2object->ioctl (v4l2object->video_fd, VIDIOC_S_EXT_CTRLS, &ctrls);
   if (ret < 0)
-    g_print ("Error while signalling force IDR\n");
+    GST_WARNING_OBJECT (self, "Error while signalling force IDR: %s (%d)",
+        g_strerror (errno), errno);
 }
 
 gboolean
