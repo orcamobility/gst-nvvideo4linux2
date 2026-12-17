@@ -180,6 +180,9 @@ struct _H264SPS
   guint32 frame_crop_bottom_offset;
 
   guint8 vui_parameters_present_flag;
+  guint8 vui_bitstream_restriction_flag;
+  guint32 vui_max_num_reorder_frames;
+  guint32 vui_max_dec_frame_buffering;
 
   /* calculated values */
   guint8 chroma_array_type;

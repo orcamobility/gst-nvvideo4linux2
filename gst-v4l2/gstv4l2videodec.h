@@ -94,6 +94,11 @@ struct _GstV4l2VideoDec
   guint32 num_extra_surfaces;
   gboolean is_drc;
   gboolean disable_dpb;
+  gint max_display_delay;
+  gboolean sps_allows_disable_dpb;
+  gboolean sps_dpb_checked;
+  gboolean active_disable_dpb;
+  gboolean disable_dpb_ioctl_failed;
   gboolean enable_full_frame;
   gboolean enable_frame_type_reporting;
   gboolean enable_error_check;
