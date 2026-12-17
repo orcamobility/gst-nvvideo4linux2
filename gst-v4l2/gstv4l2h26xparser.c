@@ -337,6 +337,115 @@ h264_parser_parse_sps (H264NalUnit * nalu,
 
 /* Parse seq_parameter_set_data() */
 static gboolean
+h264_parse_hrd_parameters (NalReader * nr)
+{
+  guint32 cpb_cnt_minus1 = 0;
+  guint8 dummy8 = 0;
+  guint32 dummy32 = 0;
+  guint i;
+
+  READ_UE_MAX (nr, cpb_cnt_minus1, 31);
+  READ_UINT8 (nr, dummy8, 4); /* bit_rate_scale */
+  READ_UINT8 (nr, dummy8, 4); /* cpb_size_scale */
+
+  for (i = 0; i <= cpb_cnt_minus1; i++) {
+    READ_UE (nr, dummy32);    /* bit_rate_value_minus1[i] */
+    READ_UE (nr, dummy32);    /* cpb_size_value_minus1[i] */
+    READ_UINT8 (nr, dummy8, 1); /* cbr_flag[i] */
+  }
+
+  READ_UINT8 (nr, dummy8, 5); /* initial_cpb_removal_delay_length_minus1 */
+  READ_UINT8 (nr, dummy8, 5); /* cpb_removal_delay_length_minus1 */
+  READ_UINT8 (nr, dummy8, 5); /* dpb_output_delay_length_minus1 */
+  READ_UINT8 (nr, dummy8, 5); /* time_offset_length */
+
+  return TRUE;
+
+error:
+  return FALSE;
+}
+
+static gboolean
+h264_parse_vui_parameters (NalReader * nr, H264SPS * sps)
+{
+  guint8 flag = 0;
+  guint8 nal_hrd_present = 0;
+  guint8 vcl_hrd_present = 0;
+  guint32 dummy32 = 0;
+  guint16 dummy16 = 0;
+
+  READ_UINT8 (nr, flag, 1); /* aspect_ratio_info_present_flag */
+  if (flag) {
+    guint8 aspect_ratio_idc = 0;
+    READ_UINT8 (nr, aspect_ratio_idc, 8);
+    if (aspect_ratio_idc == 255) { /* Extended_SAR */
+      READ_UINT16 (nr, dummy16, 16); /* sar_width */
+      READ_UINT16 (nr, dummy16, 16); /* sar_height */
+    }
+  }
+
+  READ_UINT8 (nr, flag, 1); /* overscan_info_present_flag */
+  if (flag)
+    READ_UINT8 (nr, flag, 1); /* overscan_appropriate_flag */
+
+  READ_UINT8 (nr, flag, 1); /* video_signal_type_present_flag */
+  if (flag) {
+    READ_UINT8 (nr, flag, 3); /* video_format */
+    READ_UINT8 (nr, flag, 1); /* video_full_range_flag */
+    READ_UINT8 (nr, flag, 1); /* colour_description_present_flag */
+    if (flag) {
+      READ_UINT8 (nr, flag, 8); /* colour_primaries */
+      READ_UINT8 (nr, flag, 8); /* transfer_characteristics */
+      READ_UINT8 (nr, flag, 8); /* matrix_coefficients */
+    }
+  }
+
+  READ_UINT8 (nr, flag, 1); /* chroma_loc_info_present_flag */
+  if (flag) {
+    READ_UE_MAX (nr, dummy32, 5); /* chroma_sample_loc_type_top_field */
+    READ_UE_MAX (nr, dummy32, 5); /* chroma_sample_loc_type_bottom_field */
+  }
+
+  READ_UINT8 (nr, flag, 1); /* timing_info_present_flag */
+  if (flag) {
+    READ_UINT32 (nr, dummy32, 32); /* num_units_in_tick */
+    READ_UINT32 (nr, dummy32, 32); /* time_scale */
+    READ_UINT8 (nr, flag, 1);      /* fixed_frame_rate_flag */
+  }
+
+  READ_UINT8 (nr, nal_hrd_present, 1);
+  if (nal_hrd_present && !h264_parse_hrd_parameters (nr))
+    goto error;
+
+  READ_UINT8 (nr, vcl_hrd_present, 1);
+  if (vcl_hrd_present && !h264_parse_hrd_parameters (nr))
+    goto error;
+
+  if (nal_hrd_present || vcl_hrd_present)
+    READ_UINT8 (nr, flag, 1); /* low_delay_hrd_flag */
+
+  READ_UINT8 (nr, flag, 1); /* pic_struct_present_flag */
+  READ_UINT8 (nr, sps->vui_bitstream_restriction_flag, 1);
+  if (sps->vui_bitstream_restriction_flag) {
+    READ_UINT8 (nr, flag, 1);      /* motion_vectors_over_pic_boundaries_flag */
+    READ_UE (nr, dummy32);         /* max_bytes_per_pic_denom */
+    READ_UE (nr, dummy32);         /* max_bits_per_mb_denom */
+    READ_UE (nr, dummy32);         /* log2_max_mv_length_horizontal */
+    READ_UE (nr, dummy32);         /* log2_max_mv_length_vertical */
+    READ_UE_MAX (nr, sps->vui_max_num_reorder_frames, 16);
+    READ_UE_MAX (nr, sps->vui_max_dec_frame_buffering, 16);
+  }
+
+  return TRUE;
+
+error:
+  sps->vui_bitstream_restriction_flag = 0;
+  sps->vui_max_num_reorder_frames = 0;
+  sps->vui_max_dec_frame_buffering = 0;
+  return FALSE;
+}
+
+static gboolean
 h264_parse_sps_data (NalReader * nr, H264SPS * sps,
     gboolean parse_vui_params)
 {
@@ -471,6 +580,13 @@ h264_parse_sps_data (NalReader * nr, H264SPS * sps,
 
   sps->fps_num_removed = 0;
   sps->fps_den_removed = 1;
+
+  if (parse_vui_params && _get_bits_uint8 (nr, &sps->vui_parameters_present_flag, 1)) {
+    if (sps->vui_parameters_present_flag) {
+      /* Best-effort VUI parse: ignore malformed VUI so SPS geometry stays valid. */
+      h264_parse_vui_parameters (nr, sps);
+    }
+  }
 
   return TRUE;
 

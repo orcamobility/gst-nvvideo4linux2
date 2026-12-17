@@ -58,6 +58,7 @@ typedef enum {
 
 #define DEFAULT_SKIP_FRAME_TYPE V4L2_SKIP_FRAMES_TYPE_NONE
 #define DEFAULT_DISABLE_DPB FALSE
+#define DEFAULT_MAX_DISPLAY_DELAY -1
 #define DEFAULT_FULL_FRAME FALSE
 #define DEFAULT_FRAME_TYPR_REPORTING FALSE
 #define DEFAULT_ERROR_CHECK FALSE
@@ -237,6 +238,7 @@ enum
   PROP_NUM_EXTRA_SURFACES,
 /*Properties exposed on Tegra only */
   PROP_DISABLE_DPB,
+  PROP_MAX_DISPLAY_DELAY,
   PROP_USE_FULL_FRAME,
   PROP_ENABLE_FRAME_TYPE_REPORTING,
   PROP_ENABLE_ERROR_CHECK,
@@ -368,6 +370,10 @@ gst_v4l2_video_dec_set_property_tegra (GObject * object,
 
     case PROP_DISABLE_DPB:
       self->disable_dpb = g_value_get_boolean (value);
+      break;
+
+    case PROP_MAX_DISPLAY_DELAY:
+      self->max_display_delay = g_value_get_int (value);
       break;
 
     case PROP_USE_FULL_FRAME:
@@ -503,6 +509,10 @@ gst_v4l2_video_dec_get_property_tegra (GObject * object,
 
     case PROP_DISABLE_DPB:
       g_value_set_boolean (value, self->disable_dpb);
+      break;
+
+    case PROP_MAX_DISPLAY_DELAY:
+      g_value_set_int (value, self->max_display_delay);
       break;
 
     case PROP_USE_FULL_FRAME:
@@ -676,6 +686,10 @@ gst_v4l2_video_dec_close (GstVideoDecoder * decoder)
 
   gst_v4l2_object_close (self->v4l2output);
   gst_v4l2_object_close (self->v4l2capture);
+#ifdef USE_V4L2_TARGET_NV
+  self->active_disable_dpb = FALSE;
+  self->disable_dpb_ioctl_failed = FALSE;
+#endif
   gst_caps_replace (&self->probed_srccaps, NULL);
   gst_caps_replace (&self->probed_sinkcaps, NULL);
 
@@ -744,12 +758,29 @@ gst_v4l2_video_dec_stop (GstVideoDecoder * decoder)
     self->input_state = NULL;
   }
 
+#ifdef USE_V4L2_TARGET_NV
+  self->sps_allows_disable_dpb = FALSE;
+  self->sps_dpb_checked = FALSE;
+  self->disable_dpb_ioctl_failed = FALSE;
+#endif
+
   GST_DEBUG_OBJECT (self, "Stopped");
 
   return TRUE;
 }
 
 #ifdef USE_V4L2_TARGET_NV
+static gboolean
+gst_v4l2_video_dec_effective_disable_dpb (GstV4l2VideoDec * self)
+{
+  if (self->disable_dpb)
+    return TRUE;
+  if (self->max_display_delay == 0 && self->sps_dpb_checked &&
+      self->sps_allows_disable_dpb)
+    return TRUE;
+  return FALSE;
+}
+
 gboolean set_v4l2_controls (GstV4l2VideoDec *self)
 {
   GST_DEBUG_OBJECT(self, "set_v4l2_controls");
@@ -784,12 +815,18 @@ gboolean set_v4l2_controls (GstV4l2VideoDec *self)
     }
   }
 #endif
-  if (self->disable_dpb != DEFAULT_DISABLE_DPB) {
-    if (!set_v4l2_video_mpeg_class (self->v4l2output,
-        V4L2_CID_MPEG_VIDEO_DISABLE_DPB,
-        self->disable_dpb)) {
-      g_print ("S_EXT_CTRLS for DISABLE_DPB failed\n");
-      return FALSE;
+  {
+    gboolean want_disable_dpb = gst_v4l2_video_dec_effective_disable_dpb (self);
+    if (want_disable_dpb || self->active_disable_dpb) {
+      if (!set_v4l2_video_mpeg_class (self->v4l2output,
+          V4L2_CID_MPEG_VIDEO_DISABLE_DPB,
+          want_disable_dpb)) {
+        g_print ("S_EXT_CTRLS for DISABLE_DPB failed\n");
+        self->disable_dpb_ioctl_failed = TRUE;
+        return FALSE;
+      }
+      self->active_disable_dpb = want_disable_dpb;
+      self->disable_dpb_ioctl_failed = FALSE;
     }
   }
 
@@ -1406,7 +1443,8 @@ static const char * const NvBufSurfaceMemType_names[] =
 };
 
 static gboolean
-gst_h265_parse_process_nal (GstV4l2VideoDec *self, H265NalUnit * nalu)
+gst_h265_parse_process_nal (GstV4l2VideoDec *self, H265NalUnit * nalu,
+    gboolean * seen_sps)
 {
   H265SPS sps = { 0, };
   guint nal_type;
@@ -1432,11 +1470,30 @@ gst_h265_parse_process_nal (GstV4l2VideoDec *self, H265NalUnit * nalu)
         /* try to not parse VUI */
         pres = h265_parser_parse_sps (&nalparser, nalu, &sps, FALSE);
         if (pres != H265_PARSER_OK) {
+          self->sps_allows_disable_dpb = FALSE;
+          self->sps_dpb_checked = TRUE;
           return FALSE;
         }
       }
       self->current_width = sps.width;
       self->current_height = sps.height;
+      {
+        guint8 max_sub = MIN (sps.max_sub_layers_minus1,
+            H265_MAX_SUB_LAYERS - 1);
+        guint8 max_reorder = sps.max_num_reorder_pics[max_sub];
+        guint8 max_dpb_minus1 = sps.max_dec_pic_buffering_minus1[max_sub];
+        gboolean allows = (max_reorder == 0) && (max_dpb_minus1 <= 1);
+        self->sps_allows_disable_dpb =
+            (*seen_sps) ? (self->sps_allows_disable_dpb && allows) : allows;
+        *seen_sps = TRUE;
+        self->sps_dpb_checked = TRUE;
+        if (self->max_display_delay == 0) {
+          GST_INFO_OBJECT (self,
+              "H.265 SPS DPB check: max_num_reorder_pics=%u "
+              "max_dec_pic_buffering_minus1=%u -> disable_dpb=%d",
+              max_reorder, max_dpb_minus1, self->sps_allows_disable_dpb);
+        }
+      }
       break;
   }
 
@@ -1444,7 +1501,8 @@ gst_h265_parse_process_nal (GstV4l2VideoDec *self, H265NalUnit * nalu)
 }
 
 static gboolean
-gst_h264_parse_process_nal (GstV4l2VideoDec *self, H264NalUnit * nalu)
+gst_h264_parse_process_nal (GstV4l2VideoDec *self, H264NalUnit * nalu,
+    gboolean * seen_sps)
 {
   guint nal_type;
   H264SPS sps = { 0, };
@@ -1475,11 +1533,36 @@ gst_h264_parse_process_nal (GstV4l2VideoDec *self, H264NalUnit * nalu)
       /* arranged for a fallback sps.id, so use that one and only warn */
       if (pres != H264_PARSER_OK) {
         GST_WARNING_OBJECT (self, "failed to parse SPS:");
+        self->sps_allows_disable_dpb = FALSE;
+        self->sps_dpb_checked = TRUE;
         return FALSE;
       }
 
       self->current_width = (sps.pic_width_in_mbs_minus1 + 1) << 4;
       self->current_height = (sps.pic_height_in_map_units_minus1 + 1) << 4;
+      {
+        gboolean no_reorder =
+            sps.vui_bitstream_restriction_flag
+                ? (sps.vui_max_num_reorder_frames == 0)
+                : (sps.pic_order_cnt_type == 2);
+        gboolean single_ref = (sps.num_ref_frames <= 1);
+        gboolean allows =
+            (sps.frame_mbs_only_flag == 1) && single_ref && no_reorder;
+        self->sps_allows_disable_dpb =
+            (*seen_sps) ? (self->sps_allows_disable_dpb && allows) : allows;
+        *seen_sps = TRUE;
+        self->sps_dpb_checked = TRUE;
+        if (self->max_display_delay == 0) {
+          GST_INFO_OBJECT (self,
+              "H.264 SPS DPB check: profile_idc=%u num_ref_frames=%u "
+              "poc_type=%u frame_mbs_only=%u vui_restriction=%u "
+              "max_reorder=%u max_dpb=%u -> disable_dpb=%d",
+              sps.profile_idc, sps.num_ref_frames, sps.pic_order_cnt_type,
+              sps.frame_mbs_only_flag, sps.vui_bitstream_restriction_flag,
+              sps.vui_max_num_reorder_frames,
+              sps.vui_max_dec_frame_buffering, self->sps_allows_disable_dpb);
+        }
+      }
 
       break;
   }
@@ -1492,46 +1575,29 @@ gst_v4l2_h265_stream_parser (GstV4l2VideoDec *self, gpointer data, guint32 size)
 {
     H265NalUnit nalu = {0};
     H265ParserResult pres = H265_PARSER_ERROR;
-    gint current_off = 0;
-    guint nalu_size = 0;
+    guint current_off = 0;
+    gboolean seen_sps = FALSE;
     GstFlowReturn ret = GST_FLOW_OK;
 
-    while (TRUE)
+    while (current_off < size)
     {
         pres = h265_parser_identify_nalu (NULL, data, current_off, size, &nalu);
-
-        nalu_size += nalu.size + 4;
-        if (nalu_size >= size)
+        if (pres == H265_PARSER_NO_NAL || pres == H265_PARSER_ERROR)
             break;
 
-        switch (pres) {
-            case H265_PARSER_OK:
-                GST_DEBUG_OBJECT (self, "complete nal (offset, size): (%u, %u) ",
-                        nalu.offset, nalu.size);
-                break;
-            case H265_PARSER_NO_NAL_END:
-                GST_WARNING_OBJECT (self, "Start of the nal found, but not the end");
-                break;
-            case H265_PARSER_ERROR:
-                /* should not really occur either */
-                GST_WARNING_OBJECT (self, "Error parsing H.265 stream. Invalid H.265 stream");
-                break;
-            case H265_PARSER_NO_NAL:
-                GST_WARNING_OBJECT (self, "No H.265 NAL unit found");
-                break;
-            default:
-                break;
-        }
+        GST_DEBUG_OBJECT (self, "%p nal found. Off: %u, Size: %u, pres: %d",
+                data, nalu.offset, nalu.size, pres);
 
-        GST_DEBUG_OBJECT (self, "%p complete nal found. Off: %u, Size: %u",
-                data, nalu.offset, nalu.size);
-
-        if (!gst_h265_parse_process_nal (self, &nalu)) {
+        if (!gst_h265_parse_process_nal (self, &nalu, &seen_sps)) {
             GST_WARNING_OBJECT (self,
                     "broken/invalid nal Type: %d, Size: %u will be dropped",
                     nalu.type, nalu.size);
         }
-        current_off += nalu.size;
+        if (pres == H265_PARSER_NO_NAL_END)
+            break;
+        if (nalu.offset + nalu.size <= current_off)
+            break;
+        current_off = nalu.offset + nalu.size;
     }
     GST_DEBUG_OBJECT (self,
             "sps width = %d height = %d \n", self->current_width, self->current_height);
@@ -1542,49 +1608,31 @@ gst_v4l2_h265_stream_parser (GstV4l2VideoDec *self, gpointer data, guint32 size)
 static GstFlowReturn
 gst_v4l2_h264_stream_parser (GstV4l2VideoDec *self, gpointer data, guint32 size)
 {
-    H264NalUnit nalu;
+    H264NalUnit nalu = {0};
     H264ParserResult pres;
-    gint current_off = 0;
-    guint nalu_size = 0;
+    guint current_off = 0;
+    gboolean seen_sps = FALSE;
     GstFlowReturn ret = GST_FLOW_OK;
 
-    while (TRUE)
+    while (current_off < size)
     {
         pres = h264_parser_identify_nalu (NULL, data, current_off, size, &nalu);
-
-        nalu_size += nalu.size + 4;
-        if (nalu_size >= size)
+        if (pres == H264_PARSER_NO_NAL || pres == H264_PARSER_ERROR)
             break;
 
-        switch (pres)
-        {
-          case H264_PARSER_OK:
-            GST_DEBUG_OBJECT(self, "complete nal (offset, size): (%u, %u) ",
-                             nalu.offset, nalu.size);
-            break;
-          case H264_PARSER_NO_NAL_END:
-            GST_WARNING_OBJECT(self, "parser will assume that the end of the data is the end of the NAL unit");
-            break;
-          case H264_PARSER_ERROR:
-            /* should not really occur either */
-            GST_WARNING_OBJECT(self, "Error parsing H.264 stream. Invalid H.264 stream");
-            break;
-          case H264_PARSER_NO_NAL:
-            GST_WARNING_OBJECT(self, "Error parsing H.264 stream. No H.264 NAL unit found");
-            break;
-        default:
-            break;
-        }
+        GST_DEBUG_OBJECT (self, "%p nal found. Off: %u, Size: %u, pres: %d",
+                data, nalu.offset, nalu.size, pres);
 
-        GST_DEBUG_OBJECT (self, "%p complete nal found. Off: %u, Size: %u",
-                data, nalu.offset, nalu.size);
-
-        if (!gst_h264_parse_process_nal (self, &nalu)) {
+        if (!gst_h264_parse_process_nal (self, &nalu, &seen_sps)) {
             GST_WARNING_OBJECT (self,
                     "broken/invalid nal Type: %d, Size: %u will be dropped",
                     nalu.type, nalu.size);
         }
-        current_off += nalu.size;
+        if (pres == H264_PARSER_NO_NAL_END)
+            break;
+        if (nalu.offset + nalu.size <= current_off)
+            break;
+        current_off = nalu.offset + nalu.size;
     }
     GST_DEBUG_OBJECT (self,
             "sps width = %d height = %d", self->current_width, self->current_height);
@@ -1694,6 +1742,16 @@ gst_v4l2_video_dec_handle_frame (GstVideoDecoder * decoder,
                                 self->old_width, self->old_height, self->current_width, self->current_height);
                 trigger_drc = true;
             }
+            else if (!self->disable_dpb_ioctl_failed &&
+                     gst_v4l2_video_dec_effective_disable_dpb(self) !=
+                     self->active_disable_dpb)
+            {
+                GST_INFO_OBJECT(self,
+                    "Decoder SPS DPB requirement changed (%d -> %d). triggering DRC seq.",
+                    self->active_disable_dpb,
+                    gst_v4l2_video_dec_effective_disable_dpb(self));
+                trigger_drc = true;
+            }
         }
 
         self->old_width = self->current_width;
@@ -1773,6 +1831,8 @@ gst_v4l2_video_dec_handle_frame (GstVideoDecoder * decoder,
 
             gst_v4l2_object_close(self->v4l2output);
             gst_v4l2_object_close(self->v4l2capture);
+            self->active_disable_dpb = FALSE;
+            self->disable_dpb_ioctl_failed = FALSE;
             if (!gst_v4l2_object_open(self->v4l2output))
                 GST_ERROR_OBJECT(self, "gst_v4l2_object_open (self->v4l2output) failed\n");
             if (!gst_v4l2_object_open_shared(self->v4l2capture, self->v4l2output))
@@ -1921,6 +1981,23 @@ gst_v4l2_video_dec_handle_frame (GstVideoDecoder * decoder,
       /* There is no reason to refuse this config */
       if (!gst_buffer_pool_set_config (pool, config))
         goto activate_failed;
+
+#ifdef USE_V4L2_TARGET_NV
+      if (!self->disable_dpb_ioctl_failed &&
+          gst_v4l2_video_dec_effective_disable_dpb (self) !=
+              self->active_disable_dpb) {
+        gboolean want_disable_dpb =
+            gst_v4l2_video_dec_effective_disable_dpb (self);
+        if (!set_v4l2_video_mpeg_class (self->v4l2output,
+            V4L2_CID_MPEG_VIDEO_DISABLE_DPB, want_disable_dpb)) {
+          GST_WARNING_OBJECT (self,
+              "S_EXT_CTRLS for DISABLE_DPB failed before REQBUFS");
+          self->disable_dpb_ioctl_failed = TRUE;
+        } else {
+          self->active_disable_dpb = want_disable_dpb;
+        }
+      }
+#endif
 
       if (!gst_buffer_pool_set_active (pool, TRUE))
         goto activate_failed;
@@ -2557,6 +2634,11 @@ gst_v4l2_video_dec_init (GstV4l2VideoDec * self)
   self->valid_vpx = FALSE;
 
   self->disable_dpb = DEFAULT_DISABLE_DPB;
+  self->max_display_delay = DEFAULT_MAX_DISPLAY_DELAY;
+  self->sps_allows_disable_dpb = FALSE;
+  self->sps_dpb_checked = FALSE;
+  self->active_disable_dpb = FALSE;
+  self->disable_dpb_ioctl_failed = FALSE;
   self->enable_full_frame = DEFAULT_FULL_FRAME;
   self->enable_frame_type_reporting = DEFAULT_FRAME_TYPR_REPORTING;
   self->enable_error_check = DEFAULT_ERROR_CHECK;
@@ -2677,6 +2759,14 @@ gst_v4l2_video_dec_class_init (GstV4l2VideoDecClass * klass)
             "Disable DPB buffer",
             "Set to disable DPB buffer for low latency",
             DEFAULT_DISABLE_DPB, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+
+    g_object_class_install_property (gobject_class, PROP_MAX_DISPLAY_DELAY,
+        g_param_spec_int ("max-display-delay",
+            "Max Display Delay",
+            "Maximum display delay (-1 = auto, 0 = disable DPB when stream "
+            "SPS permits)",
+            -1, 0, DEFAULT_MAX_DISPLAY_DELAY,
+            G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
     g_object_class_install_property (gobject_class, PROP_USE_FULL_FRAME,
         g_param_spec_boolean ("enable-full-frame",
