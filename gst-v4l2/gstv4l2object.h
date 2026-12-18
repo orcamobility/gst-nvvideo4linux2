@@ -190,8 +190,9 @@ struct _GstV4l2Object {
   /* wanted mode */
   GstV4l2IOMode req_mode;
 
-  /* optional pool */
+  /* optional pool (pointer access synchronized by pool_lock) */
   GstBufferPool *pool;
+  GMutex pool_lock;
 
   /* the video device's capabilities */
   struct v4l2_capability vcap;

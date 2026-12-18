@@ -588,6 +588,7 @@ gst_v4l2_object_new (GstElement * element,
   v4l2object->n_v4l2_planes = 0;
 
   v4l2object->no_initial_format = FALSE;
+  g_mutex_init (&v4l2object->pool_lock);
 
   /* We now disable libv4l2 by default, but have an env to enable it. */
 #ifdef HAVE_LIBV4L2
@@ -637,6 +638,8 @@ gst_v4l2_object_destroy (GstV4l2Object * v4l2object)
   if (v4l2object->extra_controls) {
     gst_structure_free (v4l2object->extra_controls);
   }
+
+  g_mutex_clear (&v4l2object->pool_lock);
 
   g_free (v4l2object);
 }
@@ -3232,8 +3235,14 @@ gst_v4l2_object_setup_pool (GstV4l2Object * v4l2object, GstCaps * caps)
   /* Map the buffers */
   GST_LOG_OBJECT (v4l2object->dbg_obj, "initiating buffer pool");
 
-  if (!(v4l2object->pool = gst_v4l2_buffer_pool_new (v4l2object, caps)))
-    goto buffer_pool_new_failed;
+  {
+    GstBufferPool *pool = gst_v4l2_buffer_pool_new (v4l2object, caps);
+    if (!pool)
+      goto buffer_pool_new_failed;
+    g_mutex_lock (&v4l2object->pool_lock);
+    v4l2object->pool = pool;
+    g_mutex_unlock (&v4l2object->pool_lock);
+  }
 
   GST_V4L2_SET_ACTIVE (v4l2object);
 
@@ -4615,11 +4624,20 @@ gboolean
 gst_v4l2_object_unlock (GstV4l2Object * v4l2object)
 {
   gboolean ret = TRUE;
+  GstBufferPool *pool = NULL;
 
   GST_LOG_OBJECT (v4l2object->dbg_obj, "start flushing");
 
-  if (v4l2object->pool && gst_buffer_pool_is_active (v4l2object->pool))
-    gst_buffer_pool_set_flushing (v4l2object->pool, TRUE);
+  g_mutex_lock (&v4l2object->pool_lock);
+  if (v4l2object->pool)
+    pool = gst_object_ref (v4l2object->pool);
+  g_mutex_unlock (&v4l2object->pool_lock);
+
+  if (pool) {
+    if (gst_buffer_pool_is_active (pool))
+      gst_buffer_pool_set_flushing (pool, TRUE);
+    gst_object_unref (pool);
+  }
 
   return ret;
 }
@@ -4628,11 +4646,20 @@ gboolean
 gst_v4l2_object_unlock_stop (GstV4l2Object * v4l2object)
 {
   gboolean ret = TRUE;
+  GstBufferPool *pool = NULL;
 
   GST_LOG_OBJECT (v4l2object->dbg_obj, "stop flushing");
 
-  if (v4l2object->pool && gst_buffer_pool_is_active (v4l2object->pool))
-    gst_buffer_pool_set_flushing (v4l2object->pool, FALSE);
+  g_mutex_lock (&v4l2object->pool_lock);
+  if (v4l2object->pool)
+    pool = gst_object_ref (v4l2object->pool);
+  g_mutex_unlock (&v4l2object->pool_lock);
+
+  if (pool) {
+    if (gst_buffer_pool_is_active (pool))
+      gst_buffer_pool_set_flushing (pool, FALSE);
+    gst_object_unref (pool);
+  }
 
   return ret;
 }
@@ -4640,6 +4667,8 @@ gst_v4l2_object_unlock_stop (GstV4l2Object * v4l2object)
 gboolean
 gst_v4l2_object_stop (GstV4l2Object * v4l2object)
 {
+  GstBufferPool *pool = NULL;
+
   GST_DEBUG_OBJECT (v4l2object->dbg_obj, "stopping");
 
   if (!GST_V4L2_IS_OPEN (v4l2object))
@@ -4647,11 +4676,15 @@ gst_v4l2_object_stop (GstV4l2Object * v4l2object)
   if (!GST_V4L2_IS_ACTIVE (v4l2object))
     goto done;
 
-  if (v4l2object->pool) {
+  g_mutex_lock (&v4l2object->pool_lock);
+  pool = v4l2object->pool;
+  v4l2object->pool = NULL;
+  g_mutex_unlock (&v4l2object->pool_lock);
+
+  if (pool) {
     GST_DEBUG_OBJECT (v4l2object->dbg_obj, "deactivating pool");
-    gst_buffer_pool_set_active (v4l2object->pool, FALSE);
-    gst_object_unref (v4l2object->pool);
-    v4l2object->pool = NULL;
+    gst_buffer_pool_set_active (pool, FALSE);
+    gst_object_unref (pool);
   }
 
   GST_V4L2_SET_INACTIVE (v4l2object);
