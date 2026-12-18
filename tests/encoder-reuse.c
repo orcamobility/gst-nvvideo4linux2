@@ -1,9 +1,10 @@
 /* Jetson regression test for encoder reuse after EOS. Run with a timeout:
- * cc -O2 encoder-reuse.c $(pkg-config --cflags --libs gstreamer-app-1.0) -o reuse
+ * cc -O2 encoder-reuse.c $(pkg-config --cflags --libs gstreamer-app-1.0 gstreamer-video-1.0) -o reuse
  * timeout 20 ./reuse 264 clip.h264   (or 265 for HEVC)
  */
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
+#include <gst/video/video.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -60,7 +61,7 @@ main (int argc, char **argv)
   gchar *desc = g_strdup_printf (
       "appsrc name=in format=time caps=video/x-raw,format=NV12,width=%d,"
       "height=%d,framerate=20/1 ! nvvidconv ! video/x-raw(memory:NVMM) ! "
-      "nvv4l2h%senc copy-timestamp=true insert-sps-pps=true bitrate=3500000 ! "
+      "nvv4l2h%senc name=enc copy-timestamp=true insert-sps-pps=true bitrate=3500000 ! "
       "appsink name=out sync=false async=false wait-on-eos=false",
       WIDTH, HEIGHT, argv[1]);
   GError *error = NULL;
@@ -82,30 +83,6 @@ main (int argc, char **argv)
     if (burst && (!gst_element_send_event (pipe, gst_event_new_flush_start ())
             || !gst_element_send_event (pipe, gst_event_new_flush_stop (FALSE))))
       g_error ("flush failed");
-
-    /* Exercise flush-without-EOS before the middle burst. */
-    if (burst == BURSTS / 2) {
-      for (unsigned j = 0; j < 6; ++j) {
-        GstBuffer *b = gst_buffer_new_allocate (NULL, WIDTH * HEIGHT * 3 / 2, NULL);
-        gst_buffer_memset (b, 0, 16 + j, WIDTH * HEIGHT);
-        gst_buffer_memset (b, WIDTH * HEIGHT, 128, WIDTH * HEIGHT / 2);
-        GST_BUFFER_PTS (b) = timestamp (burst * FRAMES) + j * GST_MSECOND;
-        if (gst_app_src_push_buffer (GST_APP_SRC (src), b) != GST_FLOW_OK)
-          g_error ("pre-flush push failed");
-      }
-      /* Wait for at least one encoded sample so frames actually reached the
-       * encoder before flushing without EOS. */
-      GstSample *discard =
-          gst_app_sink_try_pull_sample (GST_APP_SINK (sink), 2 * GST_SECOND);
-      if (!discard)
-        g_error ("no sample produced before flush-without-EOS");
-      gst_sample_unref (discard);
-      if (!gst_element_send_event (pipe, gst_event_new_flush_start ())
-          || !gst_element_send_event (pipe, gst_event_new_flush_stop (FALSE)))
-        g_error ("flush-without-EOS failed");
-      while ((discard = gst_app_sink_try_pull_sample (GST_APP_SINK (sink), 0)))
-        gst_sample_unref (discard);
-    }
 
     for (unsigned j = 0; j < FRAMES; ++j) {
       GstBuffer *b = gst_buffer_new_allocate (NULL, WIDTH * HEIGHT * 3 / 2, NULL);

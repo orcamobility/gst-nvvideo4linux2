@@ -773,6 +773,7 @@ gst_v4l2_video_enc_start (GstVideoEncoder * encoder)
 
   gst_v4l2_object_unlock (self->v4l2output);
   g_atomic_int_set (&self->active, TRUE);
+  g_atomic_int_set (&self->flushing, FALSE);
   self->output_flow = GST_FLOW_OK;
 
   self->drained = FALSE;
@@ -1116,6 +1117,7 @@ gst_v4l2_video_enc_flush (GstVideoEncoder * encoder)
   }
 
   self->output_flow = GST_FLOW_OK;
+  g_atomic_int_set (&self->flushing, FALSE);
 
   gst_v4l2_object_unlock_stop (self->v4l2output);
   gst_v4l2_object_unlock_stop (self->v4l2capture);
@@ -1505,6 +1507,12 @@ gst_v4l2_video_enc_loop (GstVideoEncoder * encoder)
 
   GST_LOG_OBJECT (encoder, "Allocate output buffer");
 
+  if (G_UNLIKELY (g_atomic_int_get (&self->flushing) ||
+          !g_atomic_int_get (&self->active))) {
+    ret = GST_FLOW_FLUSHING;
+    goto beach;
+  }
+
   buffer = gst_video_encoder_allocate_output_buffer (encoder,
       self->v4l2capture->info.size);
 
@@ -1711,6 +1719,13 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
       goto drop;
     }
     gst_video_codec_state_unref (state);
+
+    /* If an async FLUSH_START or PAUSED_TO_READY arrived while we were
+     * recreating the queues, bail out before activating pools or starting the
+     * srcpad task so FLUSH_STOP is never blocked by a task that missed it. */
+    if (g_atomic_int_get (&self->flushing) ||
+        GST_PAD_IS_FLUSHING (GST_VIDEO_ENCODER_SINK_PAD (encoder)))
+      goto flushing;
   }
 
   task_state = gst_pad_get_task_state (GST_VIDEO_DECODER_SRC_PAD (self));
@@ -1746,6 +1761,10 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
     set_v4l2_video_mpeg_class (self->v4l2capture,
               V4L2_CID_MPEG_SET_POLL_INTERRUPT, 1);
 #endif
+
+    if (g_atomic_int_get (&self->flushing) ||
+        !g_atomic_int_get (&self->active))
+      goto flushing;
 
     GST_DEBUG_OBJECT (self, "Starting encoding thread");
 
@@ -2040,6 +2059,7 @@ gst_v4l2_video_enc_sink_event (GstVideoEncoder * encoder, GstEvent * event)
   switch (GST_EVENT_TYPE (event)) {
     case GST_EVENT_FLUSH_START:
       GST_DEBUG_OBJECT (self, "flush start");
+      g_atomic_int_set (&self->flushing, TRUE);
       gst_v4l2_object_unlock (self->v4l2output);
       gst_v4l2_object_unlock (self->v4l2capture);
       break;
@@ -2109,6 +2129,7 @@ gst_v4l2_video_enc_change_state (GstElement * element,
 
   if (transition == GST_STATE_CHANGE_PAUSED_TO_READY) {
     g_atomic_int_set (&self->active, FALSE);
+    g_atomic_int_set (&self->flushing, TRUE);
     gst_v4l2_object_unlock (self->v4l2output);
     gst_v4l2_object_unlock (self->v4l2capture);
 
