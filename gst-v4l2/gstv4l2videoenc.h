@@ -118,6 +118,7 @@ struct _GstV4l2VideoEnc
   gboolean active;
   gboolean processing;
   gboolean drained;
+  gint flushing;
   GstFlowReturn output_flow;
 
   GMutex loop_lock;
