@@ -1111,7 +1111,7 @@ gst_v4l2_video_enc_flush (GstVideoEncoder * encoder)
 #endif
     gst_pad_stop_task (encoder->srcpad);
 
-    GST_VIDEO_ENCODER_STREAM_UNLOCK (encoder);
+    GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
 
   }
 
@@ -1700,11 +1700,17 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
     gst_v4l2_object_stop (self->v4l2output);
     gst_v4l2_object_stop (self->v4l2capture);
     ok = gst_v4l2_video_enc_set_format (encoder, state);
-    gst_video_codec_state_unref (state);
     if (!ok) {
+      gst_v4l2_object_stop (self->v4l2output);
+      gst_v4l2_object_stop (self->v4l2capture);
+      if (!self->input_state)
+        self->input_state = state;
+      else
+        gst_video_codec_state_unref (state);
       ret = GST_FLOW_NOT_NEGOTIATED;
       goto drop;
     }
+    gst_video_codec_state_unref (state);
   }
 
   task_state = gst_pad_get_task_state (GST_VIDEO_DECODER_SRC_PAD (self));
@@ -1819,18 +1825,11 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
   /* ERRORS */
 activate_failed:
   {
-#ifdef USE_V4L2_TARGET_NV
-    /* Release the entry added to the queue in the case of failure */
-    if (self->tracing_file_enc) {
-      in_time = g_queue_pop_tail (self->got_frame_pt);
-      g_free (in_time);
-    }
-#endif
     GST_ELEMENT_ERROR (self, RESOURCE, SETTINGS,
         (_("Failed to allocate required memory.")),
         ("Buffer pool activation failed"));
-    return GST_FLOW_ERROR;
-
+    ret = GST_FLOW_ERROR;
+    goto drop;
   }
 flushing:
   {
@@ -2048,6 +2047,7 @@ gst_v4l2_video_enc_sink_event (GstVideoEncoder * encoder, GstEvent * event)
       break;
   }
 
+  gst_event_ref (event);
   ret = GST_VIDEO_ENCODER_CLASS (parent_class)->sink_event (encoder, event);
 
   switch (GST_EVENT_TYPE (event)) {
@@ -2091,11 +2091,13 @@ gst_v4l2_video_enc_sink_event (GstVideoEncoder * encoder, GstEvent * event)
     if (!set_v4l2_video_mpeg_class (self->v4l2output,
       V4L2_CID_MPEG_VIDEO_GOP_SIZE, self->iframeinterval)) {
       g_print ("S_EXT_CTRLS for GOP_SIZE failed\n");
+      gst_event_unref (event);
       return FALSE;
     }
   }
 #endif
 
+  gst_event_unref (event);
   return ret;
 }
 
