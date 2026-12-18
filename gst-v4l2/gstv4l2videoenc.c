@@ -775,6 +775,7 @@ gst_v4l2_video_enc_start (GstVideoEncoder * encoder)
   g_atomic_int_set (&self->active, TRUE);
   self->output_flow = GST_FLOW_OK;
 
+  self->drained = FALSE;
   self->hash_pts_systemtime = g_hash_table_new(NULL, NULL);
 
   return TRUE;
@@ -862,6 +863,7 @@ gst_v4l2_video_enc_finish (GstVideoEncoder * encoder)
 {
   GstV4l2VideoEnc *self = GST_V4L2_VIDEO_ENC (encoder);
   GstFlowReturn ret = GST_FLOW_OK;
+  gboolean restart_on_reuse = FALSE;
 
   if (gst_pad_get_task_state (encoder->srcpad) != GST_TASK_STARTED)
     goto done;
@@ -877,6 +879,7 @@ gst_v4l2_video_enc_finish (GstVideoEncoder * encoder)
 #else
   if (gst_v4l2_encoder_cmd (self->v4l2capture, V4L2_ENC_CMD_STOP,
           V4L2_DEC_CMD_STOP_TO_BLACK)) {
+    restart_on_reuse = !is_cuvid;
 #endif
     /* Wait for the task to be drained or stopped by a concurrent flush/stop */
     g_mutex_lock (&self->loop_lock);
@@ -899,6 +902,9 @@ gst_v4l2_video_enc_finish (GstVideoEncoder * encoder)
 
   if (ret == GST_FLOW_FLUSHING)
     ret = self->output_flow;
+
+  if (restart_on_reuse)
+    self->drained = TRUE;
 
   GST_DEBUG_OBJECT (encoder, "Done draining buffers");
 
@@ -1078,6 +1084,7 @@ gst_v4l2_video_enc_set_format (GstVideoEncoder * encoder,
   }
 
   self->input_state = gst_video_codec_state_ref (state);
+  self->drained = FALSE;
 
   GST_DEBUG_OBJECT (self, "output caps: %" GST_PTR_FORMAT, state->caps);
 
@@ -1678,6 +1685,27 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
 
   if (G_UNLIKELY (!g_atomic_int_get (&self->active)))
     goto flushing;
+
+  /* After ENC_CMD_STOP, FLUSH_STOP clears the flushing flags but the
+   * Jetson device still returns EPIPE on the next DQBUF. Recreate both
+   * queues on first reuse, even if the caps stayed identical. Do this
+   * here so shutdown and flush without a drain do not allocate pools. */
+  if (G_UNLIKELY (self->drained)) {
+    GstVideoCodecState *state = self->input_state;
+    gboolean ok;
+
+    if (!state)
+      goto process_failed;
+    self->input_state = NULL;
+    gst_v4l2_object_stop (self->v4l2output);
+    gst_v4l2_object_stop (self->v4l2capture);
+    ok = gst_v4l2_video_enc_set_format (encoder, state);
+    gst_video_codec_state_unref (state);
+    if (!ok) {
+      ret = GST_FLOW_NOT_NEGOTIATED;
+      goto drop;
+    }
+  }
 
   task_state = gst_pad_get_task_state (GST_VIDEO_DECODER_SRC_PAD (self));
   if (task_state == GST_TASK_STOPPED || task_state == GST_TASK_PAUSED) {

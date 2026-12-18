@@ -117,6 +117,7 @@ struct _GstV4l2VideoEnc
   GstVideoCodecState *input_state;
   gboolean active;
   gboolean processing;
+  gboolean drained;
   GstFlowReturn output_flow;
 
   GMutex loop_lock;
