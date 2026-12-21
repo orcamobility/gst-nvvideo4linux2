@@ -3237,11 +3237,19 @@ gst_v4l2_object_setup_pool (GstV4l2Object * v4l2object, GstCaps * caps)
 
   {
     GstBufferPool *pool = gst_v4l2_buffer_pool_new (v4l2object, caps);
+    GstBufferPool *old_pool = NULL;
     if (!pool)
       goto buffer_pool_new_failed;
     g_mutex_lock (&v4l2object->pool_lock);
+    old_pool = v4l2object->pool;
     v4l2object->pool = pool;
     g_mutex_unlock (&v4l2object->pool_lock);
+    if (old_pool) {
+      GST_WARNING_OBJECT (v4l2object->dbg_obj,
+          "replacing an already set up buffer pool");
+      gst_buffer_pool_set_active (old_pool, FALSE);
+      gst_object_unref (old_pool);
+    }
   }
 
   GST_V4L2_SET_ACTIVE (v4l2object);
@@ -4600,17 +4608,33 @@ gst_v4l2_object_set_crop (GstV4l2Object * obj)
   return TRUE;
 }
 
+GstBufferPool *
+gst_v4l2_object_get_buffer_pool (GstV4l2Object * v4l2object)
+{
+  GstBufferPool *pool = NULL;
+
+  g_mutex_lock (&v4l2object->pool_lock);
+  if (v4l2object->pool)
+    pool = gst_object_ref (v4l2object->pool);
+  g_mutex_unlock (&v4l2object->pool_lock);
+
+  return pool;
+}
+
 gboolean
 gst_v4l2_object_caps_equal (GstV4l2Object * v4l2object, GstCaps * caps)
 {
+  GstBufferPool *pool;
   GstStructure *config;
   GstCaps *oldcaps = NULL;
   gboolean ret;
 
-  if (!v4l2object->pool)
+  pool = gst_v4l2_object_get_buffer_pool (v4l2object);
+  if (!pool)
     return FALSE;
 
-  config = gst_buffer_pool_get_config (v4l2object->pool);
+  config = gst_buffer_pool_get_config (pool);
+  gst_object_unref (pool);
   gst_buffer_pool_config_get_params (config, &oldcaps, NULL, NULL, NULL);
 
   ret = oldcaps && gst_caps_is_equal (caps, oldcaps);
@@ -4624,15 +4648,11 @@ gboolean
 gst_v4l2_object_unlock (GstV4l2Object * v4l2object)
 {
   gboolean ret = TRUE;
-  GstBufferPool *pool = NULL;
+  GstBufferPool *pool;
 
   GST_LOG_OBJECT (v4l2object->dbg_obj, "start flushing");
 
-  g_mutex_lock (&v4l2object->pool_lock);
-  if (v4l2object->pool)
-    pool = gst_object_ref (v4l2object->pool);
-  g_mutex_unlock (&v4l2object->pool_lock);
-
+  pool = gst_v4l2_object_get_buffer_pool (v4l2object);
   if (pool) {
     if (gst_buffer_pool_is_active (pool))
       gst_buffer_pool_set_flushing (pool, TRUE);
@@ -4646,15 +4666,11 @@ gboolean
 gst_v4l2_object_unlock_stop (GstV4l2Object * v4l2object)
 {
   gboolean ret = TRUE;
-  GstBufferPool *pool = NULL;
+  GstBufferPool *pool;
 
   GST_LOG_OBJECT (v4l2object->dbg_obj, "stop flushing");
 
-  g_mutex_lock (&v4l2object->pool_lock);
-  if (v4l2object->pool)
-    pool = gst_object_ref (v4l2object->pool);
-  g_mutex_unlock (&v4l2object->pool_lock);
-
+  pool = gst_v4l2_object_get_buffer_pool (v4l2object);
   if (pool) {
     if (gst_buffer_pool_is_active (pool))
       gst_buffer_pool_set_flushing (pool, FALSE);
@@ -4673,8 +4689,6 @@ gst_v4l2_object_stop (GstV4l2Object * v4l2object)
 
   if (!GST_V4L2_IS_OPEN (v4l2object))
     goto done;
-  if (!GST_V4L2_IS_ACTIVE (v4l2object))
-    goto done;
 
   g_mutex_lock (&v4l2object->pool_lock);
   pool = v4l2object->pool;
@@ -4686,6 +4700,9 @@ gst_v4l2_object_stop (GstV4l2Object * v4l2object)
     gst_buffer_pool_set_active (pool, FALSE);
     gst_object_unref (pool);
   }
+
+  if (!GST_V4L2_IS_ACTIVE (v4l2object))
+    goto done;
 
   GST_V4L2_SET_INACTIVE (v4l2object);
 
@@ -4797,7 +4814,7 @@ gboolean
 gst_v4l2_object_decide_allocation (GstV4l2Object * obj, GstQuery * query)
 {
   GstCaps *caps;
-  GstBufferPool *pool = NULL, *other_pool = NULL;
+  GstBufferPool *pool = NULL, *other_pool = NULL, *own_pool = NULL;
   GstStructure *config;
   guint size = 0, min = 0, max = 0, own_min = 0;
   gboolean update;
@@ -4813,8 +4830,12 @@ gst_v4l2_object_decide_allocation (GstV4l2Object * obj, GstQuery * query)
 
   gst_query_parse_allocation (query, &caps, NULL);
 
-  if (obj->pool == NULL) {
+  own_pool = gst_v4l2_object_get_buffer_pool (obj);
+  if (own_pool == NULL) {
     if (!gst_v4l2_object_setup_pool (obj, caps))
+      goto pool_failed;
+    own_pool = gst_v4l2_object_get_buffer_pool (obj);
+    if (own_pool == NULL)
       goto pool_failed;
   }
 
@@ -4870,7 +4891,7 @@ gst_v4l2_object_decide_allocation (GstV4l2Object * obj, GstQuery * query)
         /* no downstream pool, use our own then */
         GST_DEBUG_OBJECT (obj->dbg_obj,
             "read/write mode: no downstream pool, using our own");
-        pool = gst_object_ref (obj->pool);
+        pool = gst_object_ref (own_pool);
         size = obj->info.size;
         pushing_from_our_pool = TRUE;
       }
@@ -4882,11 +4903,11 @@ gst_v4l2_object_decide_allocation (GstV4l2Object * obj, GstQuery * query)
        * our own, so it can serve itself */
       if (pool == NULL)
         goto no_downstream_pool;
-      gst_v4l2_buffer_pool_set_other_pool (GST_V4L2_BUFFER_POOL (obj->pool),
+      gst_v4l2_buffer_pool_set_other_pool (GST_V4L2_BUFFER_POOL (own_pool),
           pool);
       other_pool = pool;
       gst_object_unref (pool);
-      pool = gst_object_ref (obj->pool);
+      pool = gst_object_ref (own_pool);
       size = obj->info.size;
       break;
 
@@ -4897,7 +4918,7 @@ gst_v4l2_object_decide_allocation (GstV4l2Object * obj, GstQuery * query)
       if (can_share_own_pool) {
         if (pool)
           gst_object_unref (pool);
-        pool = gst_object_ref (obj->pool);
+        pool = gst_object_ref (own_pool);
         size = obj->info.size;
         GST_DEBUG_OBJECT (obj->dbg_obj,
             "streaming mode: using our own pool %" GST_PTR_FORMAT, pool);
@@ -4974,7 +4995,7 @@ gst_v4l2_object_decide_allocation (GstV4l2Object * obj, GstQuery * query)
     min = MAX (min, GST_V4L2_MIN_BUFFERS);
 
     /* To import we need the other pool to hold at least own_min */
-    if (obj->pool == pool)
+    if (own_pool == pool)
       min += own_min;
   }
 
@@ -4983,7 +5004,7 @@ gst_v4l2_object_decide_allocation (GstV4l2Object * obj, GstQuery * query)
     max = MAX (min, max);
 
   /* First step, configure our own pool */
-  config = gst_buffer_pool_get_config (obj->pool);
+  config = gst_buffer_pool_get_config (own_pool);
 
   if (obj->need_video_meta || has_video_meta) {
     GST_DEBUG_OBJECT (obj->dbg_obj, "activate Video Meta");
@@ -4998,19 +5019,19 @@ gst_v4l2_object_decide_allocation (GstV4l2Object * obj, GstQuery * query)
       GST_PTR_FORMAT, config);
 
   /* Our pool often need to adjust the value */
-  if (!gst_buffer_pool_set_config (obj->pool, config)) {
-    config = gst_buffer_pool_get_config (obj->pool);
+  if (!gst_buffer_pool_set_config (own_pool, config)) {
+    config = gst_buffer_pool_get_config (own_pool);
 
     GST_DEBUG_OBJECT (obj->dbg_obj, "own pool config changed to %"
         GST_PTR_FORMAT, config);
 
     /* our pool will adjust the maximum buffer, which we are fine with */
-    if (!gst_buffer_pool_set_config (obj->pool, config))
+    if (!gst_buffer_pool_set_config (own_pool, config))
       goto config_failed;
   }
 
   /* Now configure the other pool if different */
-  if (obj->pool != pool)
+  if (own_pool != pool)
     other_pool = pool;
 
   if (other_pool) {
@@ -5061,6 +5082,8 @@ gst_v4l2_object_decide_allocation (GstV4l2Object * obj, GstQuery * query)
   if (pool)
     gst_object_unref (pool);
 
+  gst_object_unref (own_pool);
+
   return TRUE;
 
 pool_failed:
@@ -5087,6 +5110,9 @@ cleanup:
 
     if (pool)
       gst_object_unref (pool);
+
+    if (own_pool)
+      gst_object_unref (own_pool);
     return FALSE;
   }
 no_downstream_pool:
@@ -5094,7 +5120,7 @@ no_downstream_pool:
     GST_ELEMENT_ERROR (obj->element, RESOURCE, SETTINGS,
         (_("No downstream pool to import from.")),
         ("When importing DMABUF or USERPTR, we need a pool to import from"));
-    return FALSE;
+    goto cleanup;
   }
 }
 
@@ -5121,8 +5147,7 @@ gst_v4l2_object_propose_allocation (GstV4l2Object * obj, GstQuery * query)
   if (caps == NULL)
     goto no_caps;
 
-  if ((pool = obj->pool))
-    gst_object_ref (pool);
+  pool = gst_v4l2_object_get_buffer_pool (obj);
 
   if (pool != NULL) {
     GstCaps *pcaps = NULL;
