@@ -772,8 +772,10 @@ gst_v4l2_video_enc_start (GstVideoEncoder * encoder)
   GST_DEBUG_OBJECT (self, "Starting");
 
   gst_v4l2_object_unlock (self->v4l2output);
-  g_atomic_int_set (&self->active, TRUE);
-  g_atomic_int_set (&self->flushing, FALSE);
+  g_mutex_lock (&self->loop_lock);
+  self->active = TRUE;
+  self->flushing = FALSE;
+  g_mutex_unlock (&self->loop_lock);
   self->output_flow = GST_FLOW_OK;
 
   self->drained = FALSE;
@@ -789,6 +791,46 @@ gst_v4l2_video_enc_notify_loop_stopped (GstV4l2VideoEnc * self)
   self->loop_running = FALSE;
   g_cond_broadcast (&self->loop_cond);
   g_mutex_unlock (&self->loop_lock);
+}
+
+static gboolean
+gst_v4l2_video_enc_is_flushing (GstV4l2VideoEnc * self)
+{
+  gboolean ret;
+
+  g_mutex_lock (&self->loop_lock);
+  ret = self->flushing || !self->active;
+  g_mutex_unlock (&self->loop_lock);
+
+  return ret;
+}
+
+static gboolean
+gst_v4l2_video_enc_activate_pool (GstV4l2VideoEnc * self,
+    GstBufferPool * pool, gboolean * was_flushing)
+{
+  *was_flushing = FALSE;
+
+  if (gst_v4l2_video_enc_is_flushing (self)) {
+    if (gst_buffer_pool_is_active (pool))
+      gst_buffer_pool_set_flushing (pool, TRUE);
+    *was_flushing = TRUE;
+    return FALSE;
+  }
+
+  if (!gst_buffer_pool_set_active (pool, TRUE))
+    return FALSE;
+
+  /* Re-check after activation: if FLUSH_START or PAUSED_TO_READY ran before
+   * the pool became active, gst_v4l2_object_unlock() skipped it. Mark it
+   * flushing now so nothing can block on it. */
+  if (gst_v4l2_video_enc_is_flushing (self)) {
+    gst_buffer_pool_set_flushing (pool, TRUE);
+    *was_flushing = TRUE;
+    return FALSE;
+  }
+
+  return TRUE;
 }
 
 static gboolean
@@ -810,7 +852,9 @@ gst_v4l2_video_enc_stop (GstVideoEncoder * encoder)
   GST_VIDEO_ENCODER_STREAM_UNLOCK (encoder);
 
   /* Should have been flushed already */
-  g_assert (g_atomic_int_get (&self->active) == FALSE);
+  g_mutex_lock (&self->loop_lock);
+  g_assert (self->active == FALSE);
+  g_mutex_unlock (&self->loop_lock);
   g_assert (g_atomic_int_get (&self->processing) == FALSE);
 
   gst_v4l2_object_stop (self->v4l2output);
@@ -1073,15 +1117,30 @@ gst_v4l2_video_enc_set_format (GstVideoEncoder * encoder,
 
   if (!gst_v4l2_object_set_format (self->v4l2output, state->caps, &error)) {
     gst_v4l2_error (self, &error);
+    gst_v4l2_object_stop (self->v4l2output);
+    gst_v4l2_object_stop (self->v4l2capture);
     return FALSE;
   }
 
   /* activating a capture pool will also call STREAMON. CODA driver will
    * refuse to configure the output if the capture is stremaing. */
-  if (!gst_buffer_pool_set_active (GST_BUFFER_POOL (self->v4l2capture->pool),
-          TRUE)) {
-    GST_WARNING_OBJECT (self, "Could not activate capture buffer pool.");
-    return FALSE;
+  {
+    GstBufferPool *capture_pool =
+        gst_v4l2_object_get_buffer_pool (self->v4l2capture);
+    gboolean was_flushing = FALSE;
+    gboolean activated = capture_pool &&
+        gst_v4l2_video_enc_activate_pool (self, capture_pool, &was_flushing);
+
+    if (capture_pool)
+      gst_object_unref (capture_pool);
+
+    if (!activated) {
+      if (!was_flushing)
+        GST_WARNING_OBJECT (self, "Could not activate capture buffer pool.");
+      gst_v4l2_object_stop (self->v4l2output);
+      gst_v4l2_object_stop (self->v4l2capture);
+      return FALSE;
+    }
   }
 
   self->input_state = gst_video_codec_state_ref (state);
@@ -1117,10 +1176,25 @@ gst_v4l2_video_enc_flush (GstVideoEncoder * encoder)
   }
 
   self->output_flow = GST_FLOW_OK;
-  g_atomic_int_set (&self->flushing, FALSE);
 
-  gst_v4l2_object_unlock_stop (self->v4l2output);
-  gst_v4l2_object_unlock_stop (self->v4l2capture);
+  {
+    gboolean active;
+
+    g_mutex_lock (&self->loop_lock);
+    if (self->active)
+      self->flushing = FALSE;
+    active = self->active;
+    g_mutex_unlock (&self->loop_lock);
+
+    if (active) {
+      gst_v4l2_object_unlock_stop (self->v4l2output);
+      gst_v4l2_object_unlock_stop (self->v4l2capture);
+      if (gst_v4l2_video_enc_is_flushing (self)) {
+        gst_v4l2_object_unlock (self->v4l2output);
+        gst_v4l2_object_unlock (self->v4l2capture);
+      }
+    }
+  }
 
   return TRUE;
 }
@@ -1507,8 +1581,7 @@ gst_v4l2_video_enc_loop (GstVideoEncoder * encoder)
 
   GST_LOG_OBJECT (encoder, "Allocate output buffer");
 
-  if (G_UNLIKELY (g_atomic_int_get (&self->flushing) ||
-          !g_atomic_int_get (&self->active))) {
+  if (G_UNLIKELY (gst_v4l2_video_enc_is_flushing (self))) {
     ret = GST_FLOW_FLUSHING;
     goto beach;
   }
@@ -1543,9 +1616,17 @@ gst_v4l2_video_enc_loop (GstVideoEncoder * encoder)
   /* FIXME Check if buffer isn't the last one here */
 
   GST_LOG_OBJECT (encoder, "Process output buffer");
-  ret =
-      gst_v4l2_buffer_pool_process (GST_V4L2_BUFFER_POOL
-      (self->v4l2capture->pool), &buffer);
+  {
+    GstBufferPool *capture_pool =
+        gst_v4l2_object_get_buffer_pool (self->v4l2capture);
+    if (G_UNLIKELY (!capture_pool)) {
+      ret = GST_FLOW_FLUSHING;
+      goto beach;
+    }
+    ret = gst_v4l2_buffer_pool_process (GST_V4L2_BUFFER_POOL (capture_pool),
+        &buffer);
+    gst_object_unref (capture_pool);
+  }
 
   if (ret != GST_FLOW_OK)
     goto beach;
@@ -1667,6 +1748,7 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
     GstVideoCodecFrame * frame)
 {
   GstV4l2VideoEnc *self = GST_V4L2_VIDEO_ENC (encoder);
+  GstBufferPool *output_pool = NULL;
   GstFlowReturn ret = GST_FLOW_OK;
   GstTaskState task_state;
 #ifdef USE_V4L2_TARGET_NV
@@ -1691,7 +1773,7 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
       g_hash_table_insert (self->hash_pts_systemtime, &frame->pts, &self->buffer_in_time);
   }
 
-  if (G_UNLIKELY (!g_atomic_int_get (&self->active)))
+  if (G_UNLIKELY (gst_v4l2_video_enc_is_flushing (self)))
     goto flushing;
 
   /* After ENC_CMD_STOP, FLUSH_STOP clears the flushing flags but the
@@ -1715,6 +1797,9 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
         self->input_state = state;
       else
         gst_video_codec_state_unref (state);
+      if (gst_v4l2_video_enc_is_flushing (self) ||
+          GST_PAD_IS_FLUSHING (GST_VIDEO_ENCODER_SINK_PAD (encoder)))
+        goto flushing;
       ret = GST_FLOW_NOT_NEGOTIATED;
       goto drop;
     }
@@ -1723,14 +1808,19 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
     /* If an async FLUSH_START or PAUSED_TO_READY arrived while we were
      * recreating the queues, bail out before activating pools or starting the
      * srcpad task so FLUSH_STOP is never blocked by a task that missed it. */
-    if (g_atomic_int_get (&self->flushing) ||
+    if (gst_v4l2_video_enc_is_flushing (self) ||
         GST_PAD_IS_FLUSHING (GST_VIDEO_ENCODER_SINK_PAD (encoder)))
       goto flushing;
   }
 
+  output_pool = gst_v4l2_object_get_buffer_pool (self->v4l2output);
+  if (G_UNLIKELY (!output_pool))
+    goto flushing;
+
   task_state = gst_pad_get_task_state (GST_VIDEO_DECODER_SRC_PAD (self));
   if (task_state == GST_TASK_STOPPED || task_state == GST_TASK_PAUSED) {
-    GstBufferPool *pool = GST_BUFFER_POOL (self->v4l2output->pool);
+    gboolean started;
+    gboolean cancelled;
 
     /* It possible that the processing thread stopped due to an error */
     if (self->output_flow != GST_FLOW_OK &&
@@ -1742,41 +1832,71 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
     }
 
     /* Ensure input internal pool is active */
-    if (!gst_buffer_pool_is_active (pool)) {
-      GstStructure *config = gst_buffer_pool_get_config (pool);
+    if (!gst_buffer_pool_is_active (output_pool)) {
+      GstStructure *config = gst_buffer_pool_get_config (output_pool);
       guint min = MAX (self->v4l2output->min_buffers, GST_V4L2_MIN_BUFFERS);
+      gboolean was_flushing = FALSE;
 
       gst_buffer_pool_config_set_params (config, self->input_state->caps,
           self->v4l2output->info.size, min, min);
 
       /* There is no reason to refuse this config */
-      if (!gst_buffer_pool_set_config (pool, config))
+      if (!gst_buffer_pool_set_config (output_pool, config))
         goto activate_failed;
 
-      if (!gst_buffer_pool_set_active (pool, TRUE))
+      if (!gst_v4l2_video_enc_activate_pool (self, output_pool, &was_flushing)) {
+        if (was_flushing)
+          goto flushing;
         goto activate_failed;
+      }
     }
+
+    /* Reserve task startup under loop_lock so async FLUSH_START /
+     * PAUSED_TO_READY waits for gst_pad_start_task() to finish before
+     * calling gst_pad_stop_task(), preventing start_task from outliving
+     * stop_task without holding loop_lock across GStreamer pad/task locks. */
+    g_mutex_lock (&self->loop_lock);
+    if (self->flushing || !self->active) {
+      g_mutex_unlock (&self->loop_lock);
+      goto flushing;
+    }
+    self->loop_starting = TRUE;
+    self->loop_running = TRUE;
+    g_mutex_unlock (&self->loop_lock);
 
 #ifdef USE_V4L2_TARGET_NV
     set_v4l2_video_mpeg_class (self->v4l2capture,
               V4L2_CID_MPEG_SET_POLL_INTERRUPT, 1);
 #endif
 
-    if (g_atomic_int_get (&self->flushing) ||
-        !g_atomic_int_get (&self->active))
-      goto flushing;
-
     GST_DEBUG_OBJECT (self, "Starting encoding thread");
 
     /* Start the processing task, when it quits, the task will disable input
      * processing to unlock input if draining, or prevent potential block */
+    started = gst_pad_start_task (encoder->srcpad,
+        (GstTaskFunction) gst_v4l2_video_enc_loop, self,
+        (GDestroyNotify) gst_v4l2_video_enc_loop_stopped);
+
     g_mutex_lock (&self->loop_lock);
-    self->loop_running = TRUE;
+    self->loop_starting = FALSE;
+    if (!started)
+      self->loop_running = FALSE;
+    cancelled = self->flushing || !self->active;
+    g_cond_broadcast (&self->loop_cond);
     g_mutex_unlock (&self->loop_lock);
-    if (!gst_pad_start_task (encoder->srcpad,
-            (GstTaskFunction) gst_v4l2_video_enc_loop, self,
-            (GDestroyNotify) gst_v4l2_video_enc_loop_stopped))
+
+    if (!started)
       goto start_task_failed;
+
+    if (cancelled) {
+      gst_v4l2_object_unlock (self->v4l2output);
+      gst_v4l2_object_unlock (self->v4l2capture);
+#ifdef USE_V4L2_TARGET_NV
+      set_v4l2_video_mpeg_class (self->v4l2capture,
+          V4L2_CID_MPEG_SET_POLL_INTERRUPT, 0);
+#endif
+      goto flushing;
+    }
   }
 
   if (frame->input_buffer) {
@@ -1787,7 +1907,7 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
                 V4L2_CID_MPEG_VIDEOENC_FORCE_IDR_FRAME, 1)) {
           GST_WARNING_OBJECT (self, "Failed to force IDR frame");
         }
-      } else if (GST_V4L2_BUFFER_POOL (self->v4l2output->pool)->streaming) {
+      } else if (GST_V4L2_BUFFER_POOL (output_pool)->streaming) {
         gst_v4l2_video_encoder_forceIDR (self);
       }
 #else
@@ -1824,20 +1944,25 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
 
     GST_VIDEO_ENCODER_STREAM_UNLOCK (encoder);
     ret =
-        gst_v4l2_buffer_pool_process (GST_V4L2_BUFFER_POOL
-        (self->v4l2output->pool), &frame->input_buffer);
+        gst_v4l2_buffer_pool_process (GST_V4L2_BUFFER_POOL (output_pool),
+        &frame->input_buffer);
     GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
 
     if (ret == GST_FLOW_FLUSHING) {
+      if (gst_v4l2_video_enc_is_flushing (self))
+        goto flushing;
       if (gst_pad_get_task_state (GST_VIDEO_DECODER_SRC_PAD (self)) !=
           GST_TASK_STARTED)
         ret = self->output_flow;
       goto drop;
     } else if (ret != GST_FLOW_OK) {
+      if (gst_v4l2_video_enc_is_flushing (self))
+        goto flushing;
       goto process_failed;
     }
   }
 
+  gst_object_unref (output_pool);
   gst_video_codec_frame_unref (frame);
   return ret;
 
@@ -1874,6 +1999,8 @@ process_failed:
   }
 drop:
   {
+    if (output_pool)
+      gst_object_unref (output_pool);
 #ifdef USE_V4L2_TARGET_NV
     /* Release the entry added to the queue in the case of failure */
     if (self->tracing_file_enc) {
@@ -1897,13 +2024,8 @@ gst_v4l2_video_enc_decide_allocation (GstVideoEncoder *
   gboolean ret = FALSE;
 
 #ifdef USE_V4L2_TARGET_NV
-  if (self->v4l2capture->active) {
-    if (self->v4l2capture->pool) {
-      GST_DEBUG_OBJECT (self->v4l2capture->dbg_obj, "deactivating pool");
-        gst_buffer_pool_set_active (self->v4l2capture->pool, FALSE);
-    }
-    GST_V4L2_SET_INACTIVE (self->v4l2capture);
-  }
+  if (self->v4l2capture->active)
+    gst_v4l2_object_stop (self->v4l2capture);
 #endif
 
   /* We need to set the format here, since this is called right after
@@ -2059,7 +2181,9 @@ gst_v4l2_video_enc_sink_event (GstVideoEncoder * encoder, GstEvent * event)
   switch (GST_EVENT_TYPE (event)) {
     case GST_EVENT_FLUSH_START:
       GST_DEBUG_OBJECT (self, "flush start");
-      g_atomic_int_set (&self->flushing, TRUE);
+      g_mutex_lock (&self->loop_lock);
+      self->flushing = TRUE;
+      g_mutex_unlock (&self->loop_lock);
       gst_v4l2_object_unlock (self->v4l2output);
       gst_v4l2_object_unlock (self->v4l2capture);
       break;
@@ -2072,13 +2196,20 @@ gst_v4l2_video_enc_sink_event (GstVideoEncoder * encoder, GstEvent * event)
 
   switch (GST_EVENT_TYPE (event)) {
     case GST_EVENT_FLUSH_START:
+      g_mutex_lock (&self->loop_lock);
+      while (self->loop_starting)
+        g_cond_wait (&self->loop_cond, &self->loop_lock);
+      g_mutex_unlock (&self->loop_lock);
+      gst_v4l2_object_unlock (self->v4l2output);
+      gst_v4l2_object_unlock (self->v4l2capture);
 #ifdef USE_V4L2_TARGET_NV
-    set_v4l2_video_mpeg_class (self->v4l2capture,
-              V4L2_CID_MPEG_SET_POLL_INTERRUPT, 0);
+      set_v4l2_video_mpeg_class (self->v4l2capture,
+          V4L2_CID_MPEG_SET_POLL_INTERRUPT, 0);
 #endif
       gst_pad_stop_task (encoder->srcpad);
       gst_v4l2_video_enc_notify_loop_stopped (self);
       GST_DEBUG_OBJECT (self, "flush start done");
+      break;
     default:
       break;
   }
@@ -2128,16 +2259,19 @@ gst_v4l2_video_enc_change_state (GstElement * element,
   GstV4l2VideoEnc *self = GST_V4L2_VIDEO_ENC (element);
 
   if (transition == GST_STATE_CHANGE_PAUSED_TO_READY) {
-    g_atomic_int_set (&self->active, FALSE);
-    g_atomic_int_set (&self->flushing, TRUE);
+    g_mutex_lock (&self->loop_lock);
+    self->active = FALSE;
+    self->flushing = TRUE;
+    while (self->loop_starting)
+      g_cond_wait (&self->loop_cond, &self->loop_lock);
+    g_mutex_unlock (&self->loop_lock);
     gst_v4l2_object_unlock (self->v4l2output);
     gst_v4l2_object_unlock (self->v4l2capture);
 
 #ifdef USE_V4L2_TARGET_NV
-  set_v4l2_video_mpeg_class (self->v4l2capture,
-              V4L2_CID_MPEG_SET_POLL_INTERRUPT, 0);
+    set_v4l2_video_mpeg_class (self->v4l2capture,
+        V4L2_CID_MPEG_SET_POLL_INTERRUPT, 0);
 #endif
-
   }
 
   return GST_ELEMENT_CLASS (parent_class)->change_state (element, transition);
@@ -2176,6 +2310,8 @@ gst_v4l2_video_enc_init (GstV4l2VideoEnc * self)
   g_mutex_init (&self->loop_lock);
   g_cond_init (&self->loop_cond);
   self->loop_running = FALSE;
+  self->loop_starting = FALSE;
+  self->flushing = FALSE;
 #ifdef USE_V4L2_TARGET_NV
   self->ratecontrol = DEFAULT_RATE_CONTROL;
   self->bitrate = GST_V4L2_VIDEO_ENC_BITRATE_DEFAULT;
