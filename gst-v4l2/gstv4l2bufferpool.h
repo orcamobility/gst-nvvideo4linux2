@@ -95,9 +95,11 @@ struct _GstV4l2BufferPool
 
 #ifdef USE_V4L2_TARGET_NV
   GstBuffer *buffers[NV_VIDEO_MAX_FRAME];
+  gboolean buffer_released[NV_VIDEO_MAX_FRAME];
   GQueue *allocated_surfaces_queue;
 #else
   GstBuffer *buffers[VIDEO_MAX_FRAME];
+  gboolean buffer_released[VIDEO_MAX_FRAME];
 #endif
 
   /* signal handlers */

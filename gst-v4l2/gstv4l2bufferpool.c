@@ -946,14 +946,23 @@ gst_v4l2_buffer_pool_streamon (GstV4l2BufferPool * pool)
 {
   GstV4l2Object *obj = pool->obj;
 
-  if (pool->streaming)
-    return TRUE;
-
   switch (obj->mode) {
     case GST_V4L2_IO_MMAP:
     case GST_V4L2_IO_USERPTR:
     case GST_V4L2_IO_DMABUF:
     case GST_V4L2_IO_DMABUF_IMPORT:
+      GST_OBJECT_LOCK (pool);
+      if (pool->streaming) {
+        GST_OBJECT_UNLOCK (pool);
+        return TRUE;
+      }
+      if (V4L2_TYPE_IS_OUTPUT (pool->obj->type) &&
+          GST_BUFFER_POOL_IS_FLUSHING (pool)) {
+        GST_OBJECT_UNLOCK (pool);
+        return FALSE;
+      }
+      GST_OBJECT_UNLOCK (pool);
+
       if (!V4L2_TYPE_IS_OUTPUT (pool->obj->type)) {
         guint num_queued;
         guint i, n = 0;
@@ -975,10 +984,24 @@ gst_v4l2_buffer_pool_streamon (GstV4l2BufferPool * pool)
           gst_v4l2_buffer_pool_resurect_buffer (pool);
       }
 
-      if (obj->ioctl (pool->video_fd, VIDIOC_STREAMON, &obj->type) < 0)
+      GST_OBJECT_LOCK (pool);
+      if (pool->streaming) {
+        GST_OBJECT_UNLOCK (pool);
+        return TRUE;
+      }
+      if (V4L2_TYPE_IS_OUTPUT (pool->obj->type) &&
+          GST_BUFFER_POOL_IS_FLUSHING (pool)) {
+        GST_OBJECT_UNLOCK (pool);
+        return FALSE;
+      }
+
+      if (obj->ioctl (pool->video_fd, VIDIOC_STREAMON, &obj->type) < 0) {
+        GST_OBJECT_UNLOCK (pool);
         goto streamon_failed;
+      }
 
       pool->streaming = TRUE;
+      GST_OBJECT_UNLOCK (pool);
 
       GST_DEBUG_OBJECT (pool, "Started streaming");
       break;
@@ -1043,8 +1066,13 @@ gst_v4l2_buffer_pool_streamoff (GstV4l2BufferPool * pool)
   for (i = 0; i < VIDEO_MAX_FRAME; i++) {
 #endif
     if (pool->buffers[i]) {
-      buffers[i] = pool->buffers[i];
+      /* For OUTPUT pools, only release buffers whose ownership has already
+       * transferred to the pool via release_buffer(); otherwise the caller
+       * still holds a ref and will release it once pool->buffers[i] is NULL. */
+      if (!V4L2_TYPE_IS_OUTPUT (pool->obj->type) || pool->buffer_released[i])
+        buffers[i] = pool->buffers[i];
       pool->buffers[i] = NULL;
+      pool->buffer_released[i] = FALSE;
       g_atomic_int_add (&pool->num_queued, -1);
     }
   }
@@ -1476,8 +1504,13 @@ gst_v4l2_buffer_pool_qbuf (GstV4l2BufferPool * pool, GstBuffer * buf)
   }
 
   GST_OBJECT_LOCK (pool);
+  if (GST_BUFFER_POOL_IS_FLUSHING (pool)) {
+    GST_OBJECT_UNLOCK (pool);
+    return GST_FLOW_FLUSHING;
+  }
   g_atomic_int_inc (&pool->num_queued);
   pool->buffers[index] = buf;
+  pool->buffer_released[index] = FALSE;
 
   if (!gst_v4l2_allocator_qbuf (pool->vallocator, group))
     goto queue_failed;
@@ -1523,25 +1556,35 @@ gst_v4l2_buffer_pool_dqbuf (GstV4l2BufferPool * pool, GstBuffer ** buffer)
   GST_LOG_OBJECT (pool, "dequeueing a buffer");
 
   res = gst_v4l2_allocator_dqbuf (pool->vallocator, &group);
+  if (res == GST_FLOW_FLUSHING ||
+      (res != GST_FLOW_OK && GST_BUFFER_POOL_IS_FLUSHING (pool)))
+    return GST_FLOW_FLUSHING;
   if (res == GST_FLOW_EOS)
     goto eos;
   if (res != GST_FLOW_OK)
     goto dqbuf_failed;
 
   /* get our GstBuffer with that index from the pool, if the buffer was
-   * outstanding we have a serious problem.
+   * outstanding we have a serious problem. Serialize against concurrent
+   * streamoff() reclaiming pool->buffers[].
    */
+  GST_OBJECT_LOCK (pool);
   outbuf = pool->buffers[group->buffer.index];
-  if (outbuf == NULL)
+  if (outbuf == NULL) {
+    gboolean flushing = GST_BUFFER_POOL_IS_FLUSHING (pool);
+    GST_OBJECT_UNLOCK (pool);
+    if (flushing)
+      return GST_FLOW_FLUSHING;
     goto no_buffer;
+  }
 
   /* mark the buffer outstanding */
   pool->buffers[group->buffer.index] = NULL;
+  pool->buffer_released[group->buffer.index] = FALSE;
   if (g_atomic_int_dec_and_test (&pool->num_queued)) {
-    GST_OBJECT_LOCK (pool);
     pool->empty = TRUE;
-    GST_OBJECT_UNLOCK (pool);
   }
+  GST_OBJECT_UNLOCK (pool);
 
 #ifdef USE_V4L2_TARGET_NV
   if (pool->obj->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
@@ -1864,7 +1907,9 @@ gst_v4l2_buffer_pool_release_buffer (GstBufferPool * bpool, GstBuffer * buffer)
 
           index = group->buffer.index;
 
+          GST_OBJECT_LOCK (pool);
           if (pool->buffers[index] == NULL) {
+            GST_OBJECT_UNLOCK (pool);
             GST_LOG_OBJECT (pool, "buffer %u not queued, putting on free list",
                 index);
 
@@ -1881,6 +1926,8 @@ gst_v4l2_buffer_pool_release_buffer (GstBufferPool * bpool, GstBuffer * buffer)
             /* the buffer is queued in the device but maybe not played yet. We just
              * leave it there and not make it available for future calls to acquire
              * for now. The buffer will be dequeued and reused later. */
+            pool->buffer_released[index] = TRUE;
+            GST_OBJECT_UNLOCK (pool);
             GST_LOG_OBJECT (pool, "buffer %u is queued", index);
           }
           break;
@@ -2374,8 +2421,11 @@ gst_v4l2_buffer_pool_process (GstV4l2BufferPool * pool, GstBuffer ** buf)
             }
           }
 
-          if ((ret = gst_v4l2_buffer_pool_qbuf (pool, to_queue)) != GST_FLOW_OK)
+          if ((ret = gst_v4l2_buffer_pool_qbuf (pool, to_queue)) != GST_FLOW_OK) {
+            if (ret == GST_FLOW_FLUSHING)
+              gst_buffer_unref (to_queue);
             goto queue_failed;
+          }
 
           /* if we are not streaming yet (this is the first buffer, start
            * streaming now */
@@ -2388,17 +2438,20 @@ gst_v4l2_buffer_pool_process (GstV4l2BufferPool * pool, GstBuffer ** buf)
 #endif
 
             /* qbuf has stored to_queue buffer but we are not in
-             * streaming state, so the flush logic won't be performed.
-             * To avoid leaks, flush the allocator and restore the queued
-             * buffer as non-queued */
-            gst_v4l2_allocator_flush (pool->vallocator);
-
-            pool->buffers[group->buffer.index] = NULL;
+             * streaming state, so the flush logic won't be performed unless a
+             * concurrent streamoff() already reclaimed it. */
+            GST_OBJECT_LOCK (pool);
+            if (pool->buffers[group->buffer.index] == to_queue) {
+              gst_v4l2_allocator_flush (pool->vallocator);
+              pool->buffers[group->buffer.index] = NULL;
+              pool->buffer_released[group->buffer.index] = FALSE;
+              g_atomic_int_add (&pool->num_queued, -1);
+            }
+            GST_OBJECT_UNLOCK (pool);
 
             gst_mini_object_set_qdata (GST_MINI_OBJECT (to_queue),
                 GST_V4L2_IMPORT_QUARK, NULL, NULL);
             gst_buffer_unref (to_queue);
-            g_atomic_int_add (&pool->num_queued, -1);
             goto start_failed;
           }
 
@@ -2470,11 +2523,18 @@ prepare_failed:
   }
 queue_failed:
   {
-    GST_ERROR_OBJECT (pool, "failed to queue buffer");
+    if (ret == GST_FLOW_FLUSHING)
+      GST_DEBUG_OBJECT (pool, "flushing while queuing buffer");
+    else
+      GST_ERROR_OBJECT (pool, "failed to queue buffer");
     return ret;
   }
 start_failed:
   {
+    if (GST_BUFFER_POOL_IS_FLUSHING (pool)) {
+      GST_DEBUG_OBJECT (pool, "flushing while starting streaming");
+      return GST_FLOW_FLUSHING;
+    }
     GST_ERROR_OBJECT (pool, "failed to start streaming");
     return GST_FLOW_ERROR;
   }

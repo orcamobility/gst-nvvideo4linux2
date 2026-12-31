@@ -1454,16 +1454,42 @@ gst_v4l2_allocator_dqbuf (GstV4l2Allocator * allocator,
   {
     if (v4l2_ioctl (obj->video_fd, VIDIOC_DQBUF, &buffer) == 0)
       break;
-    else if (errno == EPIPE)
-      goto error;
+    else {
+      int err = errno;
+      GstBufferPool *pool = gst_v4l2_object_get_buffer_pool (obj);
+      gboolean flushing = !pool || GST_BUFFER_POOL_IS_FLUSHING (pool);
+      if (pool)
+        gst_object_unref (pool);
+      if (flushing || !g_atomic_int_get (&allocator->active)) {
+        GST_DEBUG_OBJECT (allocator,
+            "dequeuing interrupted while flushing (errno %d: %s)", err,
+            g_strerror (err));
+        return GST_FLOW_FLUSHING;
+      }
+      if (err == EPIPE || err == EINVAL || err == EBADF || err == ENODEV) {
+        errno = err;
+        goto error;
+      }
+    }
   }
 #endif
+
+  GST_OBJECT_LOCK (allocator);
+  if (!g_atomic_int_get (&allocator->active) ||
+      buffer.index >= allocator->count ||
+      allocator->groups[buffer.index] == NULL) {
+    GST_OBJECT_UNLOCK (allocator);
+    GST_DEBUG_OBJECT (allocator,
+        "allocator stopped while dequeuing buffer %u", buffer.index);
+    return GST_FLOW_FLUSHING;
+  }
 
   group = allocator->groups[buffer.index];
 
   if (!IS_QUEUED (group->buffer)) {
-    GST_ERROR_OBJECT (allocator,
-        "buffer %i was not queued, this indicate a driver bug.", buffer.index);
+    GST_OBJECT_UNLOCK (allocator);
+    GST_DEBUG_OBJECT (allocator,
+        "buffer %i was not queued (likely flushed concurrently).", buffer.index);
     return GST_FLOW_ERROR;
   }
 
@@ -1539,6 +1565,8 @@ gst_v4l2_allocator_dqbuf (GstV4l2Allocator * allocator,
   /* Release the memory, possibly making it RW again */
   for (i = 0; i < group->n_mem; i++)
     gst_memory_unref (group->mem[i]);
+
+  GST_OBJECT_UNLOCK (allocator);
 
   *group_out = group;
   return GST_FLOW_OK;
