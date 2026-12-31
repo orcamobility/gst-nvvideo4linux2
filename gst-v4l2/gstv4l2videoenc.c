@@ -1723,9 +1723,12 @@ beach:
   gst_buffer_replace (&buffer, NULL);
   self->output_flow = ret;
   g_atomic_int_set (&self->processing, FALSE);
+  /* Pause srcpad before unlocking v4l2output so any sink thread woken with
+   * GST_FLOW_FLUSHING observes srcpad != GST_TASK_STARTED and propagates
+   * self->output_flow instead of GST_FLOW_FLUSHING. */
+  gst_pad_pause_task (encoder->srcpad);
   gst_v4l2_object_unlock (self->v4l2output);
   gst_v4l2_video_enc_notify_loop_stopped (self);
-  gst_pad_pause_task (encoder->srcpad);
 }
 
 static void

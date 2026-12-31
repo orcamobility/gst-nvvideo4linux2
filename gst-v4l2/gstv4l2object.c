@@ -4654,8 +4654,17 @@ gst_v4l2_object_unlock (GstV4l2Object * v4l2object)
 
   pool = gst_v4l2_object_get_buffer_pool (v4l2object);
   if (pool) {
-    if (gst_buffer_pool_is_active (pool))
+    if (gst_buffer_pool_is_active (pool)) {
       gst_buffer_pool_set_flushing (pool, TRUE);
+#ifdef USE_V4L2_TARGET_NV
+      /* On Tegra (libtegrav4l2), VIDIOC_DQBUF on the OUTPUT plane blocks in
+       * TegraV4L2_Poll_OPlane() on the OPlane semaphore, which
+       * V4L2_CID_MPEG_SET_POLL_INTERRUPT does not signal. Stream off the
+       * OUTPUT plane so any blocked VIDIOC_DQBUF wakes up immediately. */
+      if (V4L2_TYPE_IS_OUTPUT (v4l2object->type))
+        gst_v4l2_buffer_pool_flush (pool);
+#endif
+    }
     gst_object_unref (pool);
   }
 

@@ -1341,9 +1341,12 @@ beach:
 
   gst_buffer_replace (&buffer, NULL);
   self->output_flow = ret;
+  /* Pause srcpad before unlocking v4l2output so any sink thread woken with
+   * GST_FLOW_FLUSHING sees srcpad != GST_TASK_STARTED and propagates
+   * self->output_flow (e.g. GST_FLOW_EOS) instead of GST_FLOW_FLUSHING. */
+  gst_pad_pause_task (decoder->srcpad);
   gst_v4l2_object_unlock (self->v4l2output);
   gst_v4l2_video_dec_notify_loop_stopped (self);
-  gst_pad_pause_task (decoder->srcpad);
 }
 
 static gboolean
@@ -2183,7 +2186,8 @@ gst_v4l2_video_dec_handle_frame (GstVideoDecoder * decoder,
     GST_VIDEO_DECODER_STREAM_LOCK (decoder);
 
     if (ret == GST_FLOW_FLUSHING) {
-      if (gst_pad_get_task_state (GST_VIDEO_DECODER_SRC_PAD (self)) !=
+      if (g_atomic_int_get (&self->active) &&
+          gst_pad_get_task_state (GST_VIDEO_DECODER_SRC_PAD (self)) !=
           GST_TASK_STARTED)
         ret = self->output_flow;
       goto drop;
